@@ -24,7 +24,7 @@
     Author:      Maurice Daly / Nickolaj Andersen
     Contact:     @modaly_it / @NickolajA
     Created:     2017-06-09
-    Updated:     2019-05-14
+    Updated:     2026-12-15
     
     Version history:
     1.0.0 - (2017-06-09) Script created
@@ -37,6 +37,12 @@
 	1.0.7 - (2019-05-01) Extended the search for OLEDLG.dll to include X: for when running from WinPE
 	1.0.8 - (2019-05-01) Fixed a bug where the script would show an error and fail if the WinUPTP log file could not be found
 	1.0.9 - (2019-05-14) Handle $Password to check if empty string or null instead of just null value
+	1.1.0 - (2026-12-15) On a 64-bit OS, fall back to the 32-bit WinUPTP.exe or Flash.cmd when the package has no 64-bit utility (issue #33).
+						 Previously only WinUPTP64.exe / Flash64.cmd were searched for, so packages that ship only the 32-bit utility, such as the ThinkPad E15 (21E6), failed with "Supported upgrade utility was not found".
+						 In WinPE, WinPEUPTP.exe is used when the package includes it (PR #36, thanks to Wavee7).
+						 A warning is logged when a 32-bit utility is selected in 64-bit WinPE, which cannot run 32-bit programs.
+						 The script now exits with code 1 when no supported utility is found. It used to stop without an error, so the task sequence step reported success.
+						 The flash utility and its exit code are now logged in WinPE as well.
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param (
@@ -124,21 +130,35 @@ Process {
 		}
 	}
 	
+	# Some Lenovo BIOS packages only ship the 32-bit utility, e.g. WinUPTP.exe without WinUPTP64.exe on
+	# the ThinkPad E15 (21E6) (issue #33). On a 64-bit OS the 64-bit utility is still preferred, and the
+	# 32-bit one is used when it is the only one in the package, instead of reporting that none was found.
+	$Is64BitOS = ([Environment]::Is64BitOperatingSystem) -eq $true
+	$InWinPE = ($TSEnvironment -ne $null) -and ($TSEnvironment.Value("_SMSTSinWinPE") -eq $true)
+
 	# WinUPTP bios upgrade utility file name
-	if (([Environment]::Is64BitOperatingSystem) -eq $true) {
-		$WinUPTPUtility = Get-ChildItem -Path $Path -Filter "*.exe" -Recurse | Where-Object { $_.Name -like "WinUPTP64.exe"	} | Select-Object -ExpandProperty FullName
+	$WinUPTPUtility = $null
+	if ($Is64BitOS) {
+		$WinUPTPUtility = Get-ChildItem -Path $Path -Filter "*.exe" -Recurse | Where-Object { $_.Name -like "WinUPTP64.exe" } | Select-Object -First 1 -ExpandProperty FullName
 	}
-	else {
-		$WinUPTPUtility = Get-ChildItem -Path $Path -Filter "*.exe" -Recurse | Where-Object { $_.Name -like "WinUPTP.exe" } | Select-Object -ExpandProperty FullName
+	if ($WinUPTPUtility -eq $null) {
+		$WinUPTPUtility = Get-ChildItem -Path $Path -Filter "*.exe" -Recurse | Where-Object { $_.Name -like "WinUPTP.exe" } | Select-Object -First 1 -ExpandProperty FullName
+		if (($WinUPTPUtility -ne $null) -and $Is64BitOS) {
+			Write-CMLogEntry -Value "WinUPTP64.exe was not found in the BIOS package, falling back to the 32-bit WinUPTP.exe" -Severity 2
+		}
 	}
-	
-    # Flash CMD upgrade utility file name
-    if (([Environment]::Is64BitOperatingSystem) -eq $true) {
-        $FlashCMDUtility = Get-ChildItem -Path $Path -Filter "*.cmd" -Recurse | Where-Object { $_.Name -like "Flash64.cmd" } | Select-Object -ExpandProperty FullName
-    }
-    else {
-        $FlashCMDUtility = Get-ChildItem -Path $Path -Filter "*.cmd" -Recurse | Where-Object { $_.Name -like "Flash.cmd" } | Select-Object -ExpandProperty FullName
-    }
+
+	# Flash CMD upgrade utility file name
+	$FlashCMDUtility = $null
+	if ($Is64BitOS) {
+		$FlashCMDUtility = Get-ChildItem -Path $Path -Filter "*.cmd" -Recurse | Where-Object { $_.Name -like "Flash64.cmd" } | Select-Object -First 1 -ExpandProperty FullName
+	}
+	if ($FlashCMDUtility -eq $null) {
+		$FlashCMDUtility = Get-ChildItem -Path $Path -Filter "*.cmd" -Recurse | Where-Object { $_.Name -like "Flash.cmd" } | Select-Object -First 1 -ExpandProperty FullName
+		if (($FlashCMDUtility -ne $null) -and $Is64BitOS) {
+			Write-CMLogEntry -Value "Flash64.cmd was not found in the BIOS package, falling back to the 32-bit Flash.cmd" -Severity 2
+		}
+	}
 
 	if ($WinUPTPUtility -ne $null) {
 		# Set required switches for silent upgrade of the bios and logging
@@ -154,10 +174,30 @@ Process {
 		$FlashUtility = $FlashCMDUtility
 	}
 	
-	if (-not($FlashUtility)) {
-		Write-CMLogEntry -Value "Supported upgrade utility was not found." -Severity 3; break
+	# Newer packages also ship WinPEUPTP.exe, Lenovo's utility for WinPE. When running in WinPE it is used
+	# in place of the utilities above (PR #36), with the same switches as WinUPTP.
+	if ($InWinPE) {
+		$WinPEUPTPUtility = Get-ChildItem -Path $Path -Filter "*.exe" -Recurse | Where-Object { $_.Name -like "WinPEUPTP.exe" } | Select-Object -First 1 -ExpandProperty FullName
+		if ($WinPEUPTPUtility -ne $null) {
+			Write-CMLogEntry -Value "Using WinPEUPTP BIOS update method" -Severity 1
+			$FlashSwitches = " /S"
+			$FlashUtility = $WinPEUPTPUtility
+		}
 	}
-	
+
+	if (-not($FlashUtility)) {
+		# exit, not break: break outside a loop ends the script with exit code 0, so the step looked successful
+		Write-CMLogEntry -Value "Supported upgrade utility was not found. Expected WinUPTP64.exe, WinUPTP.exe, Flash64.cmd or Flash.cmd (or WinPEUPTP.exe in WinPE) in $($Path)" -Severity 3; exit 1
+	}
+	Write-CMLogEntry -Value "Selected flash utility: $($FlashUtility)" -Severity 1
+
+	# 64-bit WinPE has no 32-bit subsystem, so a 32-bit utility is unlikely to start there. It is still
+	# attempted, and a failure to start is logged by the flash step, but the BIOS update step should run
+	# in the full OS for these models.
+	if ($Is64BitOS -and $InWinPE -and ($FlashUtility -notlike "*WinUPTP64.exe") -and ($FlashUtility -notlike "*Flash64.cmd") -and ($FlashUtility -notlike "*WinPEUPTP.exe")) {
+		Write-CMLogEntry -Value "The selected flash utility is 32-bit and the task sequence is running in 64-bit WinPE, which cannot run 32-bit programs. If the flash fails to start, run the BIOS update step in the full OS for this model" -Severity 2
+	}
+
 	if (-not([System.String]::IsNullOrEmpty($Password))) {
 		# Add password to the flash bios switches
 		$FlashSwitches = $FlashSwitches + " /pass:$($Password)"
@@ -173,10 +213,12 @@ Process {
 	if (($TSEnvironment -ne $null) -and ($TSEnvironment.Value("_SMSTSinWinPE") -eq $true)) {
 		try {
 			# Start flash update process
+			Write-CMLogEntry -Value "Running Flash Update - $($FlashUtility)" -Severity 1
 			$FlashProcess = Start-Process -FilePath $FlashUtility -ArgumentList "$FlashSwitches" -Passthru -Wait
-			
+
 			#Output Exit Code for testing purposes
 			$FlashProcess.ExitCode | Out-File -FilePath $LogFilePath
+			Write-CMLogEntry -Value "Flash utility exit code: $($FlashProcess.ExitCode)" -Severity 1
 			
 			#Get winuptp.log file
 			$WinUPTPLog = Get-ChildItem -Filter "*.log" -Recurse | Where-Object { $_.Name -like "winuptp.log" } -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
